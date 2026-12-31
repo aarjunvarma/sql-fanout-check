@@ -5,9 +5,11 @@ import unittest
 from sqlglot.errors import SqlglotError
 
 from fanout_check import Unsupported, check
-from fanout_check.sample import SHOP
+from fanout_check.sample import EXAMPLES, FIXES, SHOP
 
 JOINED = "FROM orders o JOIN shipments s ON s.order_id = o.id"
+FEES = "SELECT order_id, SUM(fee) AS fees FROM shipments GROUP BY order_id"
+PAID = "SELECT order_id, SUM(paid) AS paid FROM payments GROUP BY order_id"
 POSTGRES_URL = os.environ.get("FANOUT_TEST_PG")
 
 
@@ -186,6 +188,7 @@ class Cases:
             "SELECT 1; DELETE FROM orders",
             "WITH x AS (SELECT 1) DELETE FROM orders",
             "SELECT 1 FROM orders UNION SELECT 2 FROM orders",
+            "WITH x AS (DELETE FROM orders RETURNING id) SELECT SUM(x.id) FROM x",
         ):
             with self.subTest(sql=sql), self.assertRaises(Unsupported):
                 check(sql, self.db, self.dialect)
@@ -215,6 +218,129 @@ class Cases:
             with self.subTest(sql=sql), self.assertRaises((Unsupported, self.database_error)):
                 check(sql, self.db, self.dialect)
             self.db.rollback()  # PostgreSQL needs this after a failed statement
+
+    def test_the_fixed_examples_are_clean_with_the_right_totals(self):
+        expected = {
+            "Revenue joined to shipments": ([(350,)], {"SUM(o.amount)": 350}),
+            "Revenue by region": ([("North", 300), ("South", 100)], {"SUM(o.amount)": 400}),
+            "Two joins at once": ([(22, 350)], {"SUM(s.fees)": 22, "SUM(p.paid)": 350}),
+        }
+        self.assertEqual(set(FIXES), set(expected))
+        for name, (answer, outer) in expected.items():
+            with self.subTest(example=name):
+                totals = self.totals(FIXES[name])
+                self.assertFalse(any(t.inflated for t in totals.values()))
+                for label, value in outer.items():
+                    self.assertNumbers(totals[label], value, value)
+                rows = self.db.execute(FIXES[name]).fetchall()
+                self.assertEqual(sorted(rows), answer)
+                self.assertTrue(any(t.inflated for t in self.totals(EXAMPLES[name]).values()))
+
+    def test_a_subquery_and_a_with_query_give_the_same_answer(self):
+        for sql in (
+            f"SELECT SUM(x.fees) FROM orders o JOIN ({FEES}) x ON x.order_id = o.id",
+            f"WITH x AS ({FEES}) SELECT SUM(x.fees) FROM orders o JOIN x ON x.order_id = o.id",
+            f"WITH f AS ({FEES}) SELECT SUM(x.fees) FROM orders o JOIN f AS x ON x.order_id = o.id",
+        ):
+            with self.subTest(sql=sql):
+                totals = self.totals(sql)
+                self.assertNumbers(totals["SUM(x.fees)"], 22, 22)
+                self.assertFalse(any(t.inflated for t in totals.values()))
+
+    def test_fan_out_inside_a_subquery_is_reported(self):
+        inner = f"SELECT o.region, SUM(o.amount) AS total {JOINED} GROUP BY o.region"
+        for sql, label in (
+            (f"SELECT SUM(x.total) FROM ({inner}) x", "SUM(o.amount) in x"),
+            (f"WITH t AS ({inner}) SELECT SUM(t.total) FROM t", "SUM(o.amount) in t"),
+            (f"SELECT x.region FROM ({inner}) x", "SUM(o.amount) in x"),
+        ):
+            with self.subTest(sql=sql):
+                total = self.only(sql)  # no outer total: its right value is unknown
+                self.assertEqual((total.label, total.inflated), (label, True))
+                self.assertNumbers(total, 450, 350)
+
+    def test_fan_out_outside_a_subquery_is_reported(self):
+        by_carrier = "SELECT order_id, carrier FROM shipments GROUP BY order_id, carrier"
+        total = self.only(
+            f"SELECT SUM(o.amount) FROM orders o JOIN ({by_carrier}) s ON s.order_id = o.id"
+        )
+        self.assertNumbers(total, 450, 350)
+        self.assertEqual(total.multiplied_by, ["s"])
+
+    def test_a_subquery_total_copied_by_a_join_is_reported(self):
+        totals = self.totals(
+            f"SELECT SUM(x.fees) FROM payments p JOIN ({FEES}) x ON x.order_id = p.order_id"
+        )
+        self.assertNumbers(totals["SUM(x.fees)"], 34, 22)
+        self.assertEqual(totals["SUM(x.fees)"].multiplied_by, ["payments (p)"])
+
+    def test_a_one_row_total(self):
+        one_row = "(SELECT SUM(fee) AS total FROM shipments) t"
+        clean = self.totals(f"SELECT SUM(o.amount) FROM orders o, {one_row}")
+        self.assertNumbers(clean["SUM(o.amount)"], 400, 400)
+        copied = self.totals(f"SELECT SUM(t.total) FROM orders o, {one_row}")
+        self.assertNumbers(copied["SUM(t.total)"], 100, 25)
+
+    def test_two_levels_of_with(self):
+        def query(extra_join):
+            return (
+                f"WITH a AS ({FEES}), b AS (SELECT o.region, SUM(a.fees) AS fees "
+                f"FROM orders o JOIN a ON a.order_id = o.id {extra_join} GROUP BY o.region) "
+                "SELECT SUM(b.fees) FROM b"
+            )
+
+        self.assertNumbers(self.totals(query(""))["SUM(b.fees)"], 22, 22)
+        totals = self.totals(query("JOIN payments p ON p.order_id = o.id"))
+        self.assertNumbers(totals["SUM(a.fees) in b"], 34, 22)
+        self.assertNotIn("SUM(b.fees)", totals)
+
+    def test_subquery_text_is_reused_as_written(self):
+        total = self.totals(
+            "SELECT SUM(x.n) -- count parcels\n"
+            "FROM orders o JOIN (\n"
+            "    SELECT order_id, COUNT(id) AS n  -- per order\n"
+            "    FROM shipments\n"
+            "    WHERE CAST(fee AS DECIMAL(10, 2)) > 4.5 AND carrier LIKE '%'\n"
+            "    GROUP BY 1  -- the key\n"
+            ") x ON x.order_id = o.id"
+        )["SUM(x.n)"]
+        self.assertNumbers(total, 3, 3)
+
+    def test_subqueries_that_cannot_be_proven_are_never_clean(self):
+        repeated = "FROM orders o JOIN shipments s ON s.order_id = o.id GROUP BY s.id, o.amount"
+        for sql in (
+            # A column that is not a SUM or COUNT may repeat from row to row.
+            f"SELECT SUM(x.amount) FROM (SELECT s.id, o.amount {repeated}) x",
+            f"SELECT SUM(x.m) FROM (SELECT s.id, o.amount, MAX(o.amount) AS m {repeated}) x",
+            "SELECT SUM(x.n) FROM "
+            "(SELECT carrier, COUNT(DISTINCT order_id) AS n FROM shipments GROUP BY carrier) x",
+            f"SELECT COUNT(x.order_id) FROM ({FEES}) x",
+            # Rows that are not distinct by construction.
+            "SELECT SUM(o.amount) FROM orders o "
+            "JOIN (SELECT order_id FROM shipments) s ON s.order_id = o.id",
+            "SELECT SUM(o.amount) FROM orders o "
+            "JOIN (SELECT * FROM shipments) s ON s.order_id = o.id",
+            "SELECT SUM(o.amount) FROM orders o "
+            "JOIN (SELECT SUM(fee) AS f FROM shipments GROUP BY order_id) s ON 1 = 1",
+            # Names, placement and forms that are not supported.
+            "SELECT SUM(o.amount) FROM orders o "
+            "JOIN (SELECT order_id, SUM(fee) FROM shipments GROUP BY order_id) s "
+            "ON s.order_id = o.id",
+            f"SELECT SUM(o.amount) FROM orders o JOIN ({FEES}) ON order_id = o.id",
+            f"SELECT SUM(o.amount) FROM orders o WHERE o.id IN (SELECT order_id FROM ({FEES}) x)",
+            "SELECT SUM(o.amount), (SELECT 1 FROM shipments) FROM orders o",
+            f"WITH x(a, b) AS ({FEES}) SELECT SUM(x.b) FROM x",
+            "WITH orders AS (SELECT id, SUM(amount) AS amount FROM orders GROUP BY id) "
+            "SELECT SUM(amount) FROM orders",
+            f"WITH RECURSIVE x AS ({FEES}) SELECT SUM(x.fees) FROM x",
+            f"SELECT SUM(x.fees) FROM (WITH y AS ({FEES}) SELECT order_id, fees FROM y) x",
+            f"SELECT SUM(x.fees) FROM ({FEES} UNION ALL {FEES}) x",
+            "SELECT SUM(x.n) FROM (SELECT COUNT(*) AS n FROM orders o "
+            "JOIN shipments s ON s.order_id = o.id) x",
+        ):
+            with self.subTest(sql=sql), self.assertRaises((Unsupported, self.database_error)):
+                check(sql, self.db, self.dialect)
+            self.db.rollback()
 
     def test_invalid_sql_is_an_error(self):
         for sql in ("SELECT SUM(o.nope) FROM orders o", "SELEC 1", ""):

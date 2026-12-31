@@ -27,6 +27,54 @@ INSERT INTO shipments VALUES
 INSERT INTO payments VALUES (1, 1, 60), (2, 1, 40), (3, 2, 200), (4, 3, 50);
 """
 
+EXAMPLES = {
+    "Revenue joined to shipments": (
+        "SELECT SUM(o.amount) AS revenue\nFROM orders o\nJOIN shipments s ON s.order_id = o.id"
+    ),
+    "Revenue by region": (
+        "SELECT o.region, SUM(o.amount) AS revenue\n"
+        "FROM orders o\n"
+        "LEFT JOIN shipments s ON s.order_id = o.id\n"
+        "GROUP BY o.region"
+    ),
+    "Two joins at once": (
+        "SELECT SUM(s.fee) AS fees, SUM(p.paid) AS paid\n"
+        "FROM orders o\n"
+        "JOIN shipments s ON s.order_id = o.id\n"
+        "JOIN payments p ON p.order_id = o.id"
+    ),
+    "A join that is safe": (
+        "SELECT SUM(s.fee) AS fees\nFROM shipments s\nJOIN orders o ON o.id = s.order_id"
+    ),
+}
+# The same questions, asked so that the join cannot copy a row.
+FIXES = {
+    "Revenue joined to shipments": (
+        "SELECT SUM(o.amount) AS revenue\n"
+        "FROM orders o\n"
+        "JOIN (SELECT order_id FROM shipments GROUP BY order_id) s\n"
+        "  ON s.order_id = o.id"
+    ),
+    "Revenue by region": (
+        "SELECT o.region, SUM(o.amount) AS revenue\n"
+        "FROM orders o\n"
+        "LEFT JOIN (\n"
+        "  SELECT order_id, COUNT(*) AS parcels FROM shipments GROUP BY order_id\n"
+        ") s ON s.order_id = o.id\n"
+        "GROUP BY o.region"
+    ),
+    "Two joins at once": (
+        "WITH parcels AS (\n"
+        "  SELECT order_id, SUM(fee) AS fees FROM shipments GROUP BY order_id),\n"
+        "instalments AS (\n"
+        "  SELECT order_id, SUM(paid) AS paid FROM payments GROUP BY order_id)\n"
+        "SELECT SUM(s.fees) AS fees, SUM(p.paid) AS paid\n"
+        "FROM orders o\n"
+        "JOIN parcels s ON s.order_id = o.id\n"
+        "JOIN instalments p ON p.order_id = o.id"
+    ),
+}
+
 # What the sample database may do once it is loaded: read, and nothing else.
 ALLOWED = {sqlite3.SQLITE_SELECT, sqlite3.SQLITE_READ, sqlite3.SQLITE_FUNCTION}
 
