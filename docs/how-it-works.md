@@ -172,7 +172,7 @@ show what it returns. Then it draws the two numbers side by side.
   PostgreSQL.
 - `tests/test_cli_and_app.py`: exit codes, the database guard, and the web app driven
   by Streamlit's `AppTest`.
-- `.github/workflows/ci.yml`: lint and tests on Python 3.10 and 3.13 with a PostgreSQL
+- `.github/workflows/ci.yml`: lint and tests on Python 3.11 and 3.13 with a PostgreSQL
   server, plus a build of the dev container.
 - `.devcontainer/devcontainer.json`: what Codespaces builds.
 

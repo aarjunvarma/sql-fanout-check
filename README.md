@@ -57,7 +57,7 @@ are still counted twice. More detail: [docs/how-it-works.md](docs/how-it-works.m
 **In GitHub Codespaces:** choose *Code → Codespaces → Create codespace*. The dev
 container installs everything and starts the web app on port 8501.
 
-**On your machine** (Python 3.10 or newer):
+**On your machine** (Python 3.11 or newer):
 
 ```bash
 pip install -r requirements.txt -e .

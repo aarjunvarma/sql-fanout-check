@@ -9,7 +9,7 @@ description = "Catch double-counted totals in SQL joins by measuring the real ro
 readme = "README.md"
 license = "MIT"
 authors = [{ name = "Arjun Chintham" }]
-requires-python = ">=3.10"
+requires-python = ">=3.11"
 dependencies = ["sqlglot>=30.41,<31"]
 
 [project.optional-dependencies]
@@ -23,7 +23,7 @@ packages = ["fanout_check"]
 
 [tool.ruff]
 line-length = 100
-target-version = "py310"
+target-version = "py311"
 
 [tool.ruff.lint]
 select = ["E", "F", "I", "B", "UP"]
