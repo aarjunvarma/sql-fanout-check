@@ -132,6 +132,25 @@ class AppTests(unittest.TestCase):
                 self.assertFalse(app.warning)
                 self.assertTrue(app.metric)
 
+    def test_shows_wrong_beside_fixed(self):
+        app = self.open_app()
+        answers = [list(frame.value.iloc[0]) for frame in app.dataframe[1:3]]
+        self.assertEqual(answers, [["450"], ["350"]])
+        verdicts = [m.value for m in app.markdown if "is counted" in m.value]
+        self.assertEqual(
+            verdicts,
+            [":red[A row is counted more than once.]", ":green[Every row is counted once.]"],
+        )
+
+    def test_checks_a_with_query(self):
+        app = self.open_app(
+            "WITH f AS (SELECT order_id, SUM(fee) AS fees FROM shipments GROUP BY order_id) "
+            "SELECT SUM(f.fees) FROM orders o JOIN f ON f.order_id = o.id"
+        )
+        self.assertFalse(app.warning)
+        self.assertFalse(app.error)
+        self.assertEqual([m.value for m in app.metric], ["25", "25", "22", "22"])
+
     def test_columns_with_the_same_name_are_all_shown(self):
         app = self.open_app("SELECT o.id, s.id FROM orders o JOIN shipments s ON s.order_id = o.id")
         self.assertEqual(list(app.dataframe[0].value.columns), ["id (1)", "id (2)"])

@@ -6,29 +6,22 @@ import streamlit as st
 
 from fanout_check import check
 from fanout_check.cli import show
-from fanout_check.sample import SHOP, sample_db
+from fanout_check.sample import EXAMPLES, FIXES, SHOP, sample_db
 
-EXAMPLES = {
-    "Revenue joined to shipments": (
-        "SELECT SUM(o.amount) AS revenue\nFROM orders o\nJOIN shipments s ON s.order_id = o.id"
-    ),
-    "Revenue by region": (
-        "SELECT o.region, SUM(o.amount) AS revenue\n"
-        "FROM orders o\n"
-        "LEFT JOIN shipments s ON s.order_id = o.id\n"
-        "GROUP BY o.region"
-    ),
-    "Two joins at once": (
-        "SELECT SUM(s.fee) AS fees, SUM(p.paid) AS paid\n"
-        "FROM orders o\n"
-        "JOIN shipments s ON s.order_id = o.id\n"
-        "JOIN payments p ON p.order_id = o.id"
-    ),
-    "A join that is safe": (
-        "SELECT SUM(s.fee) AS fees\nFROM shipments s\nJOIN orders o ON o.id = s.order_id"
-    ),
-}
 MAX_APP_ROWS = 10_000
+
+
+def run_query(sql):
+    """Check the query, and only if that works, run it. Returns (totals, result)."""
+    with closing(sample_db()) as database:  # new every time, so visitors share nothing
+        totals = check(sql, database, max_rows=MAX_APP_ROWS)
+        cursor = database.execute(sql)
+        names = [column[0] for column in cursor.description]
+        # Two columns may share a name (o.id, s.id); number them so both are shown.
+        names = [n if names.count(n) == 1 else f"{n} ({i + 1})" for i, n in enumerate(names)]
+        rows = cursor.fetchmany(100)
+    return totals, [dict(zip(names, map(show, row), strict=True)) for row in rows]
+
 
 st.title("Is your SQL total double-counted?")
 st.write(
@@ -40,13 +33,7 @@ example = st.selectbox("Example", list(EXAMPLES))
 sql = st.text_area("One SELECT query", EXAMPLES[example], height=160, max_chars=2000, key=example)
 
 try:
-    with closing(sample_db()) as database:  # new every run, so visitors share nothing
-        totals = check(sql, database, max_rows=MAX_APP_ROWS)
-        cursor = database.execute(sql)
-        names = [column[0] for column in cursor.description]
-        # Two columns may share a name (o.id, s.id); number them so both are shown.
-        names = [n if names.count(n) == 1 else f"{n} ({i + 1})" for i, n in enumerate(names)]
-        result = [dict(zip(names, map(show, row), strict=True)) for row in cursor.fetchmany(100)]
+    totals, result = run_query(sql)
 except Exception as error:
     st.warning(f"Could not check this query, so it is not marked as safe. {error}")
 else:
@@ -79,6 +66,21 @@ else:
                 ],
                 hide_index=True,
             )
+
+if example in FIXES:
+    st.subheader("Wrong beside fixed")
+    st.write("The example, and the same question asked with one row per order first.")
+    versions = [("Double-counted", EXAMPLES[example]), ("Fixed", FIXES[example])]
+    for column, (title, query) in zip(st.columns(2), versions, strict=True):
+        checked, answer = run_query(query)
+        with column:
+            st.write(f"**{title}**")
+            st.code(query, language="sql", wrap_lines=True)
+            st.dataframe(answer, hide_index=True)
+            if any(total.inflated for total in checked):
+                st.write(":red[A row is counted more than once.]")
+            else:
+                st.write(":green[Every row is counted once.]")
 
 with st.expander("Sample tables"):
     with closing(sample_db()) as database:
