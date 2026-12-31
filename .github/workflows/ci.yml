@@ -10,6 +10,7 @@ permissions:
 jobs:
   test:
     runs-on: ubuntu-latest
+    timeout-minutes: 10
     strategy:
       matrix:
         python-version: ["3.11", "3.13"]
@@ -36,14 +37,19 @@ jobs:
 
   devcontainer:
     runs-on: ubuntu-latest
+    timeout-minutes: 15
     steps:
       - uses: actions/checkout@v5
-      # Builds the same container Codespaces uses, then starts the app inside it.
-      - uses: devcontainers/ci@v0.3
-        with:
-          push: never
-          runCmd: |
-            set -e
+      - run: npm install --global @devcontainers/cli@0
+      # Builds the same container Codespaces uses. postAttachCommand is skipped
+      # because it starts the app and never returns; the next step starts it itself.
+      - run: devcontainer up --workspace-folder . --skip-post-attach
+      - name: Test and start the app inside the container
+        run: |
+          devcontainer exec --workspace-folder . bash -ec '
             python -m unittest
-            streamlit run app.py --server.headless true > /tmp/app.log 2>&1 &
+            streamlit run app.py --server.headless true \
+              --server.enableCORS false --server.enableXsrfProtection false > /tmp/app.log 2>&1 &
+            trap "kill $!" EXIT
             curl --fail --retry 30 --retry-delay 1 --retry-connrefused http://localhost:8501/_stcore/health
+          '
