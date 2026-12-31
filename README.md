@@ -2,6 +2,8 @@
 
 Checks the real rows in your database for totals that a SQL join has double-counted.
 
+**[Live app](https://sql-fanout-check.streamlit.app)**: try it on a small sample shop.
+
 ## The problem
 
 A shop has four orders worth 400 in total. Order 1 was sent in two parcels.
