@@ -1,0 +1,10 @@
+{
+  "name": "sql-fanout-check",
+  "image": "mcr.microsoft.com/devcontainers/python:3.12",
+  "postCreateCommand": "pip install -r requirements.txt -e .",
+  "postAttachCommand": "streamlit run app.py --server.enableCORS false --server.enableXsrfProtection false",
+  "forwardPorts": [8501],
+  "portsAttributes": {
+    "8501": { "label": "fanout-check app", "onAutoForward": "openPreview" }
+  }
+}
