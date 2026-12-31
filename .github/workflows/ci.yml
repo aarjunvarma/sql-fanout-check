@@ -1,0 +1,49 @@
+name: CI
+
+on:
+  push:
+  pull_request:
+
+permissions:
+  contents: read
+
+jobs:
+  test:
+    runs-on: ubuntu-latest
+    strategy:
+      matrix:
+        python-version: ["3.10", "3.13"]
+    services:
+      postgres:
+        image: postgres:16
+        env:
+          POSTGRES_PASSWORD: postgres
+        ports:
+          - 5432:5432
+        options: >-
+          --health-cmd pg_isready --health-interval 5s --health-timeout 5s --health-retries 10
+    steps:
+      - uses: actions/checkout@v5
+      - uses: actions/setup-python@v6
+        with:
+          python-version: ${{ matrix.python-version }}
+      - run: pip install -r requirements.txt -e . ruff==0.17.8
+      - run: ruff check .
+      - run: ruff format --check .
+      - run: python -m unittest -v
+        env:
+          FANOUT_TEST_PG: postgresql://postgres:postgres@localhost:5432/postgres
+
+  devcontainer:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v5
+      # Builds the same container Codespaces uses, then starts the app inside it.
+      - uses: devcontainers/ci@v0.3
+        with:
+          push: never
+          runCmd: |
+            set -e
+            python -m unittest
+            streamlit run app.py --server.headless true > /tmp/app.log 2>&1 &
+            curl --fail --retry 30 --retry-delay 1 --retry-connrefused http://localhost:8501/_stcore/health
