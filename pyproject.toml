@@ -1,0 +1,29 @@
+[build-system]
+requires = ["setuptools>=77"]
+build-backend = "setuptools.build_meta"
+
+[project]
+name = "sql-fanout-check"
+version = "0.1.0"
+description = "Catch double-counted totals in SQL joins by measuring the real rows"
+readme = "README.md"
+license = "MIT"
+authors = [{ name = "Arjun Chintham" }]
+requires-python = ">=3.10"
+dependencies = ["sqlglot>=30.41,<31"]
+
+[project.optional-dependencies]
+postgres = ["psycopg[binary]>=3.1,<4"]
+
+[project.scripts]
+fanout-check = "fanout_check.cli:main"
+
+[tool.setuptools]
+packages = ["fanout_check"]
+
+[tool.ruff]
+line-length = 100
+target-version = "py310"
+
+[tool.ruff.lint]
+select = ["E", "F", "I", "B", "UP"]
