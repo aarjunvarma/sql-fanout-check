@@ -112,6 +112,16 @@ class Cases:
                     sorted(total.groups), [(("North",), 400, 300), (("South",), 50, 50)]
                 )
 
+    def test_group_by_number_after_a_star_is_refused(self):
+        # * expands to several columns, so "2" is not the second item in the text.
+        with self.assertRaises((Unsupported, self.database_error)):
+            check(f"SELECT o.*, SUM(o.amount) {JOINED} GROUP BY 2", self.db, self.dialect)
+
+    def test_where_may_not_use_a_select_alias(self):
+        sql = f'SELECT o.amount * 0 AS "big", SUM(o.amount) {JOINED} WHERE "big" < 100'
+        with self.assertRaises((Unsupported, self.database_error)):
+            check(sql, self.db, self.dialect)
+
     def test_a_row_in_two_groups_is_still_a_finding(self):
         # Order 1 is in both the DHL and the UPS group, so the groups do not add up.
         total = self.only(f"SELECT s.carrier, SUM(o.amount) {JOINED} GROUP BY s.carrier")

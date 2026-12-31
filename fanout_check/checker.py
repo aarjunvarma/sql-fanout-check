@@ -66,6 +66,7 @@ def check(sql, connection, dialect="sqlite", max_rows=MAX_ROWS):
     run("EXPLAIN " + sql)  # the database rejects invalid SQL without running it
 
     tables = read_tables(query, run, dialect)
+    check_filter_names(query, tables)
     wanted = find_totals(query, tables, dialect)
     if not wanted:
         return []
@@ -74,10 +75,14 @@ def check(sql, connection, dialect="sqlite", max_rows=MAX_ROWS):
     row_ids = [f"{t.ref}.{column}" for t in tables.values() for column in t.row_id]
     values = [argument for _, _, argument in wanted]
 
-    if run(f"SELECT COUNT(*) {from_where}")[0][0] > max_rows:
+    count = run(f"SELECT COUNT(*) {from_where}")[0][0]
+    if count > max_rows:
         raise Unsupported(f"the join returns more than {max_rows:,} rows")
+    records = run(f"SELECT {', '.join(groups + row_ids + values)} {from_where}")
+    if len(records) != count:  # for example, an aggregate slipped into the measurement
+        raise Unsupported("could not read one line per joined row")
     rows = []
-    for record in run(f"SELECT {', '.join(groups + row_ids + values)} {from_where}"):
+    for record in records:
         record = list(record)
         key = tuple(record[: len(groups)])
         position = len(groups)
@@ -216,6 +221,25 @@ def read_tables(query, run, dialect):
     return tables
 
 
+def check_filter_names(query, tables):
+    """Every plain name in WHERE and ON must be a column.
+
+    SQLite also lets them name a SELECT alias, and reads an unknown "name" in
+    double quotes as text. The measurement has no aliases, so it could filter
+    differently from the real query.
+    """
+    filters = [query.args.get("where")] + [j.args.get("on") for j in query.args.get("joins") or []]
+    known = {"rowid", "_rowid_", "oid", "ctid", "tableoid"}.union(
+        *(t.columns for t in tables.values())
+    )
+    for part in filter(None, filters):
+        for column in part.find_all(exp.Column):
+            if not column.table and column.name.lower() not in known:
+                raise Unsupported(
+                    f"{column.sql()} in WHERE or ON is not a column (use 'single quotes' for text)"
+                )
+
+
 def find_totals(query, tables, dialect):
     """List (function, table alias, argument SQL) for each total to measure."""
     wanted = []
@@ -284,6 +308,8 @@ def group_columns(query, tables, select_items, group_items):
     columns = []
     for node, text in zip(group.expressions, group_items, strict=True):
         if isinstance(node, exp.Literal) and node.is_int:  # GROUP BY 1
+            if any(item.find(exp.Star) and not item.find(exp.AggFunc) for item in query.selects):
+                raise Unsupported("GROUP BY a number after * is not supported")
             position = int(node.this) - 1
             if not 0 <= position < len(select_items):
                 raise Unsupported(f"GROUP BY {node.this} is out of range")
