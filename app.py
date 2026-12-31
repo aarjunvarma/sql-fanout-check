@@ -44,6 +44,8 @@ try:
         totals = check(sql, database, max_rows=MAX_APP_ROWS)
         cursor = database.execute(sql)
         names = [column[0] for column in cursor.description]
+        # Two columns may share a name (o.id, s.id); number them so both are shown.
+        names = [n if names.count(n) == 1 else f"{n} ({i + 1})" for i, n in enumerate(names)]
         result = [dict(zip(names, map(show, row), strict=True)) for row in cursor.fetchmany(100)]
 except Exception as error:
     st.warning(f"Could not check this query, so it is not marked as safe. {error}")

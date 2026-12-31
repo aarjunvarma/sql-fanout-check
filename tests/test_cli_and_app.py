@@ -132,6 +132,10 @@ class AppTests(unittest.TestCase):
                 self.assertFalse(app.warning)
                 self.assertTrue(app.metric)
 
+    def test_columns_with_the_same_name_are_all_shown(self):
+        app = self.open_app("SELECT o.id, s.id FROM orders o JOIN shipments s ON s.order_id = o.id")
+        self.assertEqual(list(app.dataframe[0].value.columns), ["id (1)", "id (2)"])
+
     def test_clean_query(self):
         app = self.open_app(CLEAN)
         self.assertEqual([m.value for m in app.metric], ["400", "400"])
