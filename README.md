@@ -42,6 +42,29 @@ FINDING  SUM(o.amount): 1 row(s) of orders counted more than once, multiplied by
   all rows       500            400
 ```
 
+## Checking the fix
+
+The usual fix is to get down to one row per order before joining. Subqueries in `FROM`
+and `JOIN`, and the same written with `WITH`, are checked too:
+
+```
+$ fanout-check "SELECT SUM(o.amount) FROM orders o JOIN (SELECT order_id FROM shipments GROUP BY order_id) s ON s.order_id = o.id" --db shop.db
+OK       SUM(o.amount): each row of orders is counted once
+This holds for the data in the database now.
+```
+
+A join *inside* a subquery that copies rows is reported, with the subquery's name:
+
+```
+$ fanout-check "SELECT SUM(x.total) FROM (SELECT o.region, SUM(o.amount) AS total FROM orders o JOIN shipments s ON s.order_id = o.id GROUP BY o.region) x" --db shop.db
+FINDING  SUM(o.amount) in x: 1 row(s) of orders counted more than once, multiplied by shipments (s)
+            reported  de-duplicated
+  North          400            300
+  all rows       450            350
+```
+
+The outer `SUM(x.total)` is not listed: its right value is unknown until `x` is fixed.
+
 ## How it works
 
 It takes your own `FROM ... WHERE` text and selects, for every joined row, the hidden
@@ -50,7 +73,9 @@ If one row of `orders` appears twice, the join copied it. The tool then adds up 
 column both ways: over all joined rows, and with each row once.
 
 Rows are told apart by identity, not by value, so two real orders that look the same
-are still counted twice. More detail: [docs/how-it-works.md](docs/how-it-works.md).
+are still counted twice. Each subquery is checked on its own first, and its rows are
+told apart by the columns it groups by. More detail:
+[docs/how-it-works.md](docs/how-it-works.md).
 
 ## Run it
 
@@ -83,8 +108,9 @@ fanout-check - --db postgresql://user@localhost:5432/mydb < query.sql
 The database is opened read-only. For a database that matters, also use a user that
 can only read.
 
-The web app shows the wrong total beside the right one for a query you can edit. It
-runs on a built-in sample shop, accepts a single `SELECT`, and cannot write:
+The web app shows the wrong total beside the right one for a query you can edit, and
+each double-counted example beside a fixed version. It runs on a built-in sample shop,
+accepts a single `SELECT` (with or without `WITH`), and cannot write:
 
 ```bash
 streamlit run app.py
@@ -107,22 +133,38 @@ fan-out joins at once, with `WHERE` and `GROUP BY`.
 
 `MIN`, `MAX` and `COUNT(DISTINCT ...)` are not affected by copies and are skipped.
 
+Subqueries in `FROM` or `JOIN`, and `WITH` queries, when their rows are different from
+each other by construction:
+
+- `GROUP BY`, with every grouped column also in the `SELECT` list,
+- an aggregate without `GROUP BY` (one row), or
+- `SELECT DISTINCT`.
+
+From outside, you may add up a subquery's `SUM` and `COUNT` columns. Every computed
+column needs a name (`AS`).
+
 ## What it refuses (exit 2)
 
-- Anything that is not one `SELECT`
-- Subqueries, `WITH` (CTEs), `UNION`, window functions, `FILTER`, `ROLLUP`
+- Anything that is not one `SELECT` (with or without `WITH`)
+- Subqueries in `WHERE` (`IN`, `EXISTS`), in the `SELECT` list or anywhere else that
+  is not `FROM`, `JOIN` or `WITH`
+- Subqueries that only filter or rename, such as `(SELECT * FROM orders WHERE ...)`
+- Adding up any other column of a subquery, including its `MIN`, `MAX`, `AVG`,
+  `COUNT(DISTINCT)` and grouped columns, because their values can repeat
+- `UNION`, window functions, `FILTER`, `ROLLUP`, `WITH RECURSIVE`, a `WITH` inside a
+  subquery, column lists such as `WITH x(a, b)`, and a `WITH` name that is also the
+  name of a table it reads
 - `COUNT(*)` or `SUM(1)` on a join: they do not say which table you are counting.
   Write `COUNT(orders.id)`
 - `SUM(DISTINCT ...)`, and `CASE`, `COALESCE`, `CAST` or any function inside
   `SUM`, `COUNT` or `AVG`
 - One aggregate that mixes tables, such as `SUM(items.quantity * products.price)`
 - Other aggregates, and functions it does not know in `SELECT`, `HAVING` or `ORDER BY`
+- A name in `WHERE` or `ON` that is not a column, such as a `SELECT` alias or text in
+  double quotes; and `GROUP BY 2` after `SELECT *`
 - Views, SQLite virtual and `WITHOUT ROWID` tables, table functions, nested joins
   in brackets
 - Joins that return more than 1,000,000 rows (10,000 in the web app)
-
-The usual fix for fan-out is to total each table in a subquery before joining. This
-tool refuses subqueries, so it **cannot confirm that fix for you**.
 
 ## Limits
 
@@ -136,8 +178,9 @@ tool refuses subqueries, so it **cannot confirm that fix for you**.
 - **It does not know whether a join is correct.** A join on the wrong column that
   copies no rows passes.
 - **It cannot see duplicates already in a table.** A row loaded twice is two rows.
-- **`HAVING` and `LIMIT` are not applied** when measuring, so groups your query hides
-  are still checked.
+- **`HAVING` and `LIMIT` are not applied** when measuring, in subqueries too, so
+  groups your query hides are still checked.
+- **Every `WITH` query is checked,** including one the main query never reads.
 - **The numbers are the bare aggregates.** For `ROUND(SUM(x) / 100, 2)` it shows
   `SUM(x)`.
 - **Per-group figures group by exact value.** With a case-insensitive column, `a` and
@@ -149,7 +192,7 @@ Tested with SQLite and PostgreSQL 16.
 
 [`sqlsure`](https://pypi.org/project/sqlsure/) already detects fan-out. It checks a
 query against relationships you declare (dbt tests, keys or a JSON model) without
-connecting to a database, covers more kinds of mistake, and reads subqueries and CTEs.
+connecting to a database, covers more kinds of mistake, and reads more query shapes.
 If you have those declarations, use it.
 
 This tool asks a different question: *with the rows in this database now, is this total

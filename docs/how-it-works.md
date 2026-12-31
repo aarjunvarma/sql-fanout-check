@@ -30,6 +30,33 @@ SELECT o.rowid, s.rowid, o.amount FROM orders o JOIN shipments s ON s.order_id =
 - `o.rowid` 1 appears twice, and `s.rowid` differs between the copies, so
   `shipments` caused them.
 
+## Subqueries
+
+A subquery has no `rowid`. So the tool only accepts subqueries whose rows are all
+different by construction, and uses the grouped columns as the identifier. For the
+fixed version of the query:
+
+```sql
+SELECT SUM(x.fees) FROM orders o
+JOIN (SELECT order_id, SUM(fee) AS fees FROM shipments GROUP BY order_id) x
+  ON x.order_id = o.id
+```
+
+it runs two measurements, the inside first:
+
+```sql
+SELECT order_id, shipments.rowid, fee FROM shipments  -- is a shipment added twice?
+SELECT o.rowid, x.order_id, x.fees FROM orders o JOIN (...) x ON x.order_id = o.id
+```
+
+Both must be clean. The first means every shipment is in at most one total. The second
+means every total is added at most once. Together: every shipment is counted at most
+once. The same argument repeats for any depth of nesting.
+
+A column that is not a `SUM` or `COUNT` has no such guarantee. In
+`SELECT s.id, o.amount ... GROUP BY s.id, o.amount`, each result row is different, yet
+order 1's amount appears in two of them. That is why adding it up is refused.
+
 ## The files
 
 | File | Job |
@@ -43,59 +70,94 @@ SELECT o.rowid, s.rowid, o.amount FROM orders o JOIN shipments s ON s.order_id =
 
 ### `Unsupported`, `Table`, `Total`
 
-`Unsupported` is the error for "I cannot check this". `Table` holds what is needed
-about one table in the query: its name, its alias, its columns and the SQL that
-identifies a row. `Total` is one result: both numbers, how many rows were copied and
-by which tables. `Total.inflated` is true when at least one row was copied.
+`Unsupported` is the error for "I cannot check this". `Table` is one item in `FROM` or
+`JOIN`, real table or subquery: its name, alias, columns and the columns that identify
+a row. A subquery also has `totals` (the columns that may be added up) and `tainted`
+(something inside it double-counts). `Total` is one result: both numbers, how many rows
+were copied and by which tables. `Total.inflated` is true when at least one row was
+copied.
 
 ### `check(sql, connection, dialect, max_rows)`
 
-The main function, in order:
+The main function:
 
 1. `parse` the SQL and refuse unsupported shapes.
-2. `cut` the original text into pieces.
-3. Run `EXPLAIN` on the query. The database checks it (unknown columns, typos)
+2. Run `EXPLAIN` on the query. The database checks it (unknown columns, typos)
    without running it.
-4. `read_tables` looks up each table in the database.
-5. `find_totals` lists the `SUM`, `COUNT` and `AVG` to measure.
-6. `group_columns` works out what to select for `GROUP BY`.
-7. Count the joined rows and stop if there are too many.
-8. Run one query that returns, per joined row: the group, every table's row
-   identifier and every value being added.
-9. `measure` each total.
+3. Handle each `WITH` query with `subquery`, in order.
+4. `scan` the main query.
 
-`run` is a small inner function because `sqlite3` and `psycopg` are called slightly
-differently. For PostgreSQL, `prepare=True` uses a protocol that accepts only one
-statement per call.
+It holds three small inner functions that share the results:
 
-### `parse(sql, dialect)`
+- `run` hides the difference between `sqlite3` and `psycopg`. For PostgreSQL,
+  `prepare=True` uses a protocol that accepts only one statement per call.
+- `scan` checks one `SELECT`: `cut` its text, `read_tables`, `check_filter_names`,
+  `find_totals`, then `read_rows` and `measure`.
+- `subquery` calls `scan` on a subquery, then `output_of`. It marks the subquery
+  `tainted` if anything inside it was inflated. `scan` calls it for each subquery it
+  meets, so nesting works by recursion.
+
+### `read_rows(...)`
+
+Counts the joined rows (and stops if there are too many), then runs one query that
+returns, per joined row: the group, every table's row identifier and every value being
+added. The `WITH` queries are put back in front so their names still work. If it gets a
+different number of lines than the count, it refuses.
+
+### `fold(identifier, dialect)`
+
+Lower-cases a name the way the database would. PostgreSQL keeps the case of a quoted
+name.
+
+### `parse(sql, dialect)` and `check_clauses(select)`
 
 Uses `sqlglot` to turn text into a tree of nodes. It requires exactly one `SELECT`,
-then rejects the features the measurement cannot handle: a second `SELECT` anywhere
-(subquery), `WITH`, window functions and so on. An `Anonymous` node is a function
-`sqlglot` does not recognise. It could be a custom aggregate, so it is refused in the
-places an aggregate can appear.
+allows other `SELECT`s only in `FROM`, `JOIN` and `WITH`, and rejects what the
+measurement cannot handle. A `WITH` query may not use its own name or a later one,
+because SQLite and PostgreSQL read that differently. `check_clauses` runs on every
+`SELECT`. An `Anonymous` node is a function `sqlglot` does not recognise. It could be a
+custom aggregate, so it is refused in the places an aggregate can appear.
 
-### `cut(sql, dialect)`
+### `cut(sql, dialect)`, `inner_queries(sql, dialect)` and `take(...)`
 
-Returns the text of each `SELECT` item, the text from `FROM` to the end of `WHERE`, and
-the text of each `GROUP BY` item. It walks the tokens (words and symbols), tracking
-bracket depth, so a comma inside `round(x, 2)` does not split an item.
+`cut` returns the text of each `SELECT` item, the text from `FROM` to the end of
+`WHERE`, and the text of each `GROUP BY` item. It walks the tokens (words and symbols),
+tracking bracket depth, so a comma inside `round(x, 2)` does not split an item.
+`inner_queries` collects the text of each `(SELECT ...)`. `take` hands the next one
+over only if parsing it again gives the same tree as the node it should belong to.
 
 Why not regenerate SQL from the tree? `sqlglot` can change it: for SQLite it writes
 `CAST(a AS NUMERIC)` back as `CAST(a AS REAL)`, which behaves differently. Reusing
 your words means the measured join is the one you wrote.
 
-### `read_tables(query, run, dialect)`
+### `read_tables(...)` and `look_up(...)`
 
-For each table in `FROM` and `JOIN`, it asks the database whether it is a real table,
-which columns it has and how to identify a row.
+`read_tables` goes through `FROM` and `JOIN`. A subquery is checked on the spot, a
+`WITH` name reuses the result from step 3, and anything else is a real table, which
+`look_up` asks the database about:
 
 - SQLite: `rowid`. If a table has its own column called `rowid`, it uses `_rowid_`.
 - PostgreSQL: `ctid` (the row's physical position) plus `tableoid` (which table it is
   stored in). Two partitions of one table can both have a row at the same `ctid`.
 
 Views have no stable row identifier, so they are refused.
+
+### `output_of(...)` and `group_key(...)`
+
+`output_of` decides whether a subquery is acceptable and what identifies its rows: the
+grouped columns, nothing at all (a single row), or every column (`DISTINCT`). Telling
+rows apart wrongly could only merge two of them, which raises a false alarm, never a
+false "clean". `group_key` finds the output column for each `GROUP BY` expression and
+refuses if it was not selected.
+
+### `selected_item(...)` and `check_filter_names(...)`
+
+`selected_item` resolves `GROUP BY 1` and `GROUP BY alias`. After `SELECT *` a number
+cannot be mapped to the text, so it is refused.
+
+`check_filter_names` refuses a name in `WHERE` or `ON` that is not a column. SQLite
+accepts a `SELECT` alias there, and reads an unknown `"name"` as text. The measuring
+query has no aliases, so it could filter different rows.
 
 ### `find_totals(query, tables, dialect)`
 
@@ -105,7 +167,10 @@ Goes through every aggregate in the query:
 - `SUM(DISTINCT)`, `AVG(DISTINCT)`: refused. They remove equal *values*, so two real
   orders of 50 would become one.
 - `COUNT(*)`: allowed with one table (nothing to copy), refused on a join.
-- Otherwise the content must be simple maths on columns of one table.
+- Otherwise the content must be simple maths on columns of one table. It only looks at
+the aggregates of the current `SELECT`. On a subquery it allows its `SUM` and `COUNT`
+columns, and leaves out totals built on a `tainted` one, because their right value is
+unknown.
 
 It returns tuples such as `("SUM", "o", "o.amount")`.
 
@@ -123,8 +188,7 @@ looking for the only table that has a column of that name.
 
 ### `group_columns(query, tables, select_items, group_items)`
 
-`GROUP BY` may name a column, a position (`GROUP BY 1`) or an alias. This returns the
-real expression to select in each case.
+The text to select so that each joined line can be put in its group.
 
 ### `add_up(func, values)`
 
@@ -154,7 +218,8 @@ group, using `dict(pairs)` to keep one value per row identifier.
 
 ## `sample.py`
 
-`SHOP` is the SQL for the sample data. `sample_db` builds it in memory, then locks it:
+`SHOP` is the SQL for the sample data, `EXAMPLES` the queries offered in the app and
+`FIXES` the fixed version of each one that double-counts. `sample_db` builds it in memory, then locks it:
 `query_only` blocks writes, `authorize` denies every action except reading and the two
 schema look-ups the checker needs (so `ATTACH` and changing settings are refused), a
 length limit blocks giant strings, and a progress handler stops a query that runs too
@@ -162,9 +227,9 @@ long.
 
 ## `app.py`
 
-A Streamlit script runs top to bottom on every interaction. It reads the query, runs
-`check` on a new sample database, and only if that succeeds runs the query itself to
-show what it returns. Then it draws the two numbers side by side.
+A Streamlit script runs top to bottom on every interaction. `run_query` runs `check`
+on a new sample database, and only if that succeeds runs the query itself. The page
+shows the two numbers side by side, then the chosen example next to its fix.
 
 ## Tests and tooling
 
@@ -183,15 +248,15 @@ A one-to-many join repeats the row on the "one" side once per match. Adding a co
 from that side then counts it several times.
 
 **How would you fix a fanned-out query?**
-Total the "many" table first, one row per key, then join. Or use `EXISTS` when the
-join is only there to filter:
+Get the "many" table down to one row per key first, then join. Or use `EXISTS` when
+the join is only there to filter:
 
 ```sql
 SELECT SUM(o.amount) FROM orders o
 WHERE EXISTS (SELECT 1 FROM shipments s WHERE s.order_id = o.id)
 ```
 
-Note that this tool refuses subqueries, so it cannot check the fixed query.
+This tool can check the first fix, but refuses `EXISTS`.
 
 **Why not `SUM(DISTINCT amount)`?**
 It removes repeated values, not repeated rows. Two different orders of 50 become one.
@@ -226,4 +291,5 @@ larger version would do the comparison in the database with
 `GROUP BY` on the row identifier.
 
 **What would you add next?**
-Subqueries and CTEs, so that the usual fix can be checked.
+`EXISTS` and `IN` in `WHERE`, the other common fix. They cannot copy rows, but the
+tool would have to prove that for each form before accepting it.
